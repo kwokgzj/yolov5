@@ -36,6 +36,8 @@ import sys
 from pathlib import Path
 
 import torch
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 FILE = Path(__file__).resolve()
 ROOT = FILE.parents[0]  # YOLOv5 root directory
@@ -68,9 +70,9 @@ from utils.torch_utils import select_device, smart_inference_mode
 
 @smart_inference_mode()
 def run(
-    weights=ROOT / "yolov5s.pt",  # model path or triton URL
+    weights=ROOT / "D:/work/yolov5/runs/train/exp42/weights/best.pt",  # model path or triton URL
     source=ROOT / "data/images",  # file/dir/URL/glob/screen/0(webcam)
-    data=ROOT / "data/coco128.yaml",  # dataset.yaml path
+    data=ROOT / "D:/work/yolov5/data/objectMaterial/data.yaml",  # dataset.yaml path
     imgsz=(640, 640),  # inference size (height, width)
     conf_thres=0.25,  # confidence threshold
     iou_thres=0.45,  # NMS IOU threshold
@@ -241,74 +243,135 @@ def run(
             gn = torch.tensor(im0.shape)[[1, 0, 1, 0]]  # normalization gain whwh
             imc = im0.copy() if save_crop else im0  # for save_crop
             annotator = Annotator(im0, line_width=line_thickness, example=str(names))
+
             if len(det):
                 # Rescale boxes from img_size to im0 size
                 det[:, :4] = scale_boxes(im.shape[2:], det[:, :4], im0.shape).round()
 
-                # Print results
-                for c in det[:, 5].unique():
-                    n = (det[:, 5] == c).sum()  # detections per class
-                    s += f"{n} {names[int(c)]}{'s' * (n > 1)}, "  # add to string
+                # 找出置信度最高的检测框
+                max_conf_idx = torch.argmax(det[:, 4])
+                max_conf_box = det[max_conf_idx, :4]  # 获取置信度最高的框坐标
 
-                # Write results
-                for *xyxy, conf, cls in reversed(det):
-                    c = int(cls)  # integer class
-                    label = names[c] if hide_conf else f"{names[c]}"
-                    confidence = float(conf)
-                    confidence_str = f"{confidence:.2f}"
+                # 转换为PIL图像以支持中文
+                from PIL import Image, ImageDraw, ImageFont
+                im0_pil = Image.fromarray(cv2.cvtColor(im0, cv2.COLOR_BGR2RGB))
+                draw = ImageDraw.Draw(im0_pil)
 
-                    if save_csv:
-                        write_to_csv(p.name, label, confidence_str)
+                # 加载中文字体
+                try:
+                    font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 20)
+                except:
+                    try:
+                        font = ImageFont.truetype("simhei.ttf", 20)
+                    except:
+                        font = ImageFont.load_default()
 
-                    if save_txt:  # Write to file
+                # 按类别组整理结果，使用中文名称
+                groups = {
+                    "目标类别": (0, 2),
+                    "特征明显度": (3, 5),
+                    "材质特性": (6, 8),
+                    "颜色特性": (9, 12),
+                    "标记点": (13, 14)
+                }
+
+                # 类别中文映射
+                chinese_names = {
+                    # 目标类别
+                    "live_face": "人脸",
+                    "live_body": "人体",
+                    "general_item": "普通物品",
+
+                    # 特征明显度
+                    "not_obvious_features": "特征不明显",
+                    "obvious_features_but_ambiguity": "特征但有歧义明显",
+                    "obvious_features": "特征明显",
+
+                    # 材质特性
+                    "reflective": "反光材质",
+                    "diffuse": "漫反射材质",
+                    "transparent": "透明材质",
+
+                    # 颜色特性
+                    "dark_color": "暗色",
+                    "light_color": "浅色",
+                    "warm_color": "暖色",
+                    "dark_gray": "深灰色",
+
+                    # 标记状态
+                    "no_marker": "无标记",
+                    "has_marker": "有标记"
+                }
+
+                # 收集每个组中置信度最高的结果
+                best_results = []
+                for group_name, (start, end) in groups.items():
+                    group_detections = []
+                    for *xyxy, conf, cls in det:
+                        c = int(cls)
+                        if start <= c <= end:
+                            group_detections.append((float(conf), c))
+
+                    if group_detections:
+                        max_conf, best_cls = max(group_detections, key=lambda x: x[0])
+                        chinese_name = chinese_names[names[best_cls]]
+                        best_results.append(f"{group_name}: {chinese_name} {max_conf:.2f}")
+
+                # 在左上角绘制检测结果
+                y_pos = 30
+                for label in best_results:
+                    draw.text((10, y_pos), label, font=font, fill=(0, 255, 0))
+                    y_pos += 30
+
+                # 将PIL图像转回OpenCV格式
+                im0 = cv2.cvtColor(np.array(im0_pil), cv2.COLOR_RGB2BGR)
+
+                # 绘制置信度最高的框
+                x1, y1, x2, y2 = map(int, max_conf_box)
+                cv2.rectangle(im0, (x1, y1), (x2, y2), (0, 255, 0), 2)  # 绿色框，线宽2
+
+                # 如果需要保存结果
+                if save_txt:
+                    for *xyxy, conf, cls in reversed(det):
+                        c = int(cls)
                         if save_format == 0:
-                            coords = (
-                                (xyxy2xywh(torch.tensor(xyxy).view(1, 4)) / gn).view(-1).tolist()
-                            )  # normalized xywh
+                            coords = (xyxy2xywh(torch.tensor(xyxy).view(1, 4)) / gn).view(-1).tolist()
                         else:
-                            coords = (torch.tensor(xyxy).view(1, 4) / gn).view(-1).tolist()  # xyxy
-                        line = (cls, *coords, conf) if save_conf else (cls, *coords)  # label format
+                            coords = (torch.tensor(xyxy).view(1, 4) / gn).view(-1).tolist()
+                        line = (cls, *coords, conf) if save_conf else (cls, *coords)
                         with open(f"{txt_path}.txt", "a") as f:
                             f.write(("%g " * len(line)).rstrip() % line + "\n")
 
-                    if save_img or save_crop or view_img:  # Add bbox to image
-                        c = int(cls)  # integer class
-                        label = None if hide_labels else (names[c] if hide_conf else f"{names[c]} {conf:.2f}")
-                        annotator.box_label(xyxy, label, color=colors(c, True))
-                    if save_crop:
-                        save_one_box(xyxy, imc, file=save_dir / "crops" / names[c] / f"{p.stem}.jpg", BGR=True)
+                # Stream results
+                if view_img:
+                    if platform.system() == "Linux" and p not in windows:
+                        windows.append(p)
+                        cv2.namedWindow(str(p), cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+                        cv2.resizeWindow(str(p), im0.shape[1], im0.shape[0])
+                    cv2.imshow(str(p), im0)
+                    cv2.waitKey(1)
 
-            # Stream results
-            im0 = annotator.result()
-            if view_img:
-                if platform.system() == "Linux" and p not in windows:
-                    windows.append(p)
-                    cv2.namedWindow(str(p), cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)  # allow window resize (Linux)
-                    cv2.resizeWindow(str(p), im0.shape[1], im0.shape[0])
-                cv2.imshow(str(p), im0)
-                cv2.waitKey(1)  # 1 millisecond
+                # Save results (image with detections)
+                if save_img:
+                    if dataset.mode == "image":
+                        cv2.imwrite(save_path, im0)
+                    else:  # 'video' or 'stream'
+                        if vid_path[i] != save_path:
+                            vid_path[i] = save_path
+                            if isinstance(vid_writer[i], cv2.VideoWriter):
+                                vid_writer[i].release()
+                            if vid_cap:
+                                fps = vid_cap.get(cv2.CAP_PROP_FPS)
+                                w = int(vid_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                                h = int(vid_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                            else:
+                                fps, w, h = 30, im0.shape[1], im0.shape[0]
+                            save_path = str(Path(save_path).with_suffix(".mp4"))
+                            vid_writer[i] = cv2.VideoWriter(save_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+                        vid_writer[i].write(im0)
 
-            # Save results (image with detections)
-            if save_img:
-                if dataset.mode == "image":
-                    cv2.imwrite(save_path, im0)
-                else:  # 'video' or 'stream'
-                    if vid_path[i] != save_path:  # new video
-                        vid_path[i] = save_path
-                        if isinstance(vid_writer[i], cv2.VideoWriter):
-                            vid_writer[i].release()  # release previous video writer
-                        if vid_cap:  # video
-                            fps = vid_cap.get(cv2.CAP_PROP_FPS)
-                            w = int(vid_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                            h = int(vid_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                        else:  # stream
-                            fps, w, h = 30, im0.shape[1], im0.shape[0]
-                        save_path = str(Path(save_path).with_suffix(".mp4"))  # force *.mp4 suffix on results videos
-                        vid_writer[i] = cv2.VideoWriter(save_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
-                    vid_writer[i].write(im0)
-
-        # Print time (inference-only)
-        LOGGER.info(f"{s}{'' if len(det) else '(no detections), '}{dt[1].dt * 1E3:.1f}ms")
+                # Print time (inference-only)
+                LOGGER.info(f"{s}{'' if len(det) else '(no detections), '}{dt[1].dt * 1E3:.1f}ms")
 
     # Print results
     t = tuple(x.t / seen * 1e3 for x in dt)  # speeds per image
@@ -365,16 +428,16 @@ def parse_opt():
         ```
     """
     parser = argparse.ArgumentParser()
-    parser.add_argument("--weights", nargs="+", type=str, default=ROOT / "yolov5s.pt", help="model path or triton URL")
-    parser.add_argument("--source", type=str, default=ROOT / "data/images", help="file/dir/URL/glob/screen/0(webcam)")
-    parser.add_argument("--data", type=str, default=ROOT / "data/coco128.yaml", help="(optional) dataset.yaml path")
+    parser.add_argument("--weights", nargs="+", type=str, default=ROOT / "D:/work/yolov5/runs/train/exp42/weights/best.pt", help="model path or triton URL")
+    parser.add_argument("--source", type=str, default=ROOT / "D:/work/yolov5/data/images", help="file/dir/URL/glob/screen/0(webcam)")
+    parser.add_argument("--data", type=str, default=ROOT / "D:/work/yolov5/data/objectMaterial/object.yaml", help="(optional) dataset.yaml path")
     parser.add_argument("--imgsz", "--img", "--img-size", nargs="+", type=int, default=[640], help="inference size h,w")
-    parser.add_argument("--conf-thres", type=float, default=0.25, help="confidence threshold")
-    parser.add_argument("--iou-thres", type=float, default=0.45, help="NMS IoU threshold")
+    parser.add_argument("--conf-thres", type=float, default=0.0001, help="confidence threshold")
+    parser.add_argument("--iou-thres", type=float, default=0.8, help="NMS IoU threshold")
     parser.add_argument("--max-det", type=int, default=1000, help="maximum detections per image")
     parser.add_argument("--device", default="", help="cuda device, i.e. 0 or 0,1,2,3 or cpu")
     parser.add_argument("--view-img", action="store_true", help="show results")
-    parser.add_argument("--save-txt", action="store_true", help="save results to *.txt")
+    parser.add_argument("--save-txt", default=True, action="store_true", help="save results to *.txt")
     parser.add_argument(
         "--save-format",
         type=int,
