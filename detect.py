@@ -33,6 +33,7 @@ import csv
 import os
 import platform
 import sys
+import json
 from pathlib import Path
 
 import torch
@@ -184,7 +185,17 @@ def run(
     # Run inference
     model.warmup(imgsz=(1 if pt or model.triton else bs, 3, *imgsz))  # warmup
     seen, windows, dt = 0, [], (Profile(device=device), Profile(device=device), Profile(device=device))
+    results_dict = {}
     for path, im, im0s, vid_cap, s in dataset:
+        # 获取文件名
+        p = Path(path)
+        filename = p.name
+
+        # 初始化当前图片的结果字典
+        results_dict[filename] = {
+            "predictions": {},
+            "confidences": {}
+        }
         with dt[0]:
             im = torch.from_numpy(im).to(model.device)
             im = im.half() if model.fp16 else im.float()  # uint8 to fp16/32
@@ -244,16 +255,33 @@ def run(
             imc = im0.copy() if save_crop else im0  # for save_crop
             annotator = Annotator(im0, line_width=line_thickness, example=str(names))
 
+            # 获取原始网络输出
+            with torch.no_grad():
+                output = model(im)  # 获取完整的模型输出
+                if isinstance(output, (list, tuple)):
+                    output = output[0]  # 如果是列表，取第一个元素
+
+                # 获取预测张量的形状
+                if len(output.shape) == 4:  # [batch, anchor, grid, dim]
+                    output = output.reshape(output.shape[0], -1, output.shape[-1])
+
+                # 提取类别分数部分 (去掉前5个值：x,y,w,h,obj)
+                cls_scores = output[i, :, 5:]  # [num_anchors, num_classes]
+
+                # 对类别分数进行sigmoid激活
+                cls_scores = torch.sigmoid(cls_scores)
+
+                # 对每个类别取最大值
+                max_scores, _ = torch.max(cls_scores, dim=0)  # [num_classes]
+
+                # 初始化所有类别的预测值字典
+                class_predictions = {j: float(max_scores[j]) for j in range(len(names))}
+
             if len(det):
                 # Rescale boxes from img_size to im0 size
                 det[:, :4] = scale_boxes(im.shape[2:], det[:, :4], im0.shape).round()
 
-                # 找出置信度最高的检测框
-                max_conf_idx = torch.argmax(det[:, 4])
-                max_conf_box = det[max_conf_idx, :4]  # 获取置信度最高的框坐标
-
                 # 转换为PIL图像以支持中文
-                from PIL import Image, ImageDraw, ImageFont
                 im0_pil = Image.fromarray(cv2.cvtColor(im0, cv2.COLOR_BGR2RGB))
                 draw = ImageDraw.Draw(im0_pil)
 
@@ -268,11 +296,11 @@ def run(
 
                 # 按类别组整理结果，使用中文名称
                 groups = {
-                    "目标类别": (0, 2),
-                    "特征明显度": (3, 5),
-                    "材质特性": (6, 8),
-                    "颜色特性": (9, 12),
-                    "标记点": (13, 14)
+                    "物品": (0, 2),
+                    "特征": (3, 5),
+                    "材质": (6, 8),
+                    "颜色": (9, 12),
+                    "标记": (13, 14)
                 }
 
                 # 类别中文映射
@@ -280,98 +308,116 @@ def run(
                     # 目标类别
                     "live_face": "人脸",
                     "live_body": "人体",
-                    "general_item": "普通物品",
+                    "general_item": "普通物体",
 
                     # 特征明显度
-                    "not_obvious_features": "特征不明显",
-                    "obvious_features_but_ambiguity": "特征但有歧义明显",
+                    "not_obvious_features": "无特征",
+                    "obvious_features_but_ambiguity": "有歧义",
                     "obvious_features": "特征明显",
 
                     # 材质特性
-                    "reflective": "反光材质",
-                    "diffuse": "漫反射材质",
-                    "transparent": "透明材质",
+                    "reflective": "反光",
+                    "diffuse": "漫反射",
+                    "transparent": "透明",
 
                     # 颜色特性
-                    "dark_color": "暗色",
+                    "dark_color": "深黑",
                     "light_color": "浅色",
                     "warm_color": "暖色",
-                    "dark_gray": "深灰色",
+                    "dark_gray": "深灰",
 
                     # 标记状态
-                    "no_marker": "无标记",
-                    "has_marker": "有标记"
+                    "no_marker": "无标记点",
+                    "has_marker": "有标记点"
                 }
 
-                # 收集每个组中置信度最高的结果
+                # 找出总体置信度最高的检测框
+                if len(det) > 0:
+                    max_conf_idx = torch.argmax(det[:, 4])
+                    max_conf_box = det[max_conf_idx, :4]
+                else:
+                    max_conf_box = torch.tensor([0, 0, 0, 0])
+
+                # 按组整理并显示结果
                 best_results = []
                 for group_name, (start, end) in groups.items():
-                    group_detections = []
-                    for *xyxy, conf, cls in det:
-                        c = int(cls)
-                        if start <= c <= end:
-                            group_detections.append((float(conf), c))
+                    group_results = []
+                    for cls_idx in range(start, end + 1):
+                        if cls_idx < len(names):
+                            conf = class_predictions[cls_idx]
+                            chinese_name = chinese_names.get(names[cls_idx], names[cls_idx])
+                            group_results.append(f"{chinese_name}: {conf:.3f}")
 
-                    if group_detections:
-                        max_conf, best_cls = max(group_detections, key=lambda x: x[0])
-                        chinese_name = chinese_names[names[best_cls]]
-                        best_results.append(f"{group_name}: {chinese_name} {max_conf:.2f}")
+                    # 将该组的所有结果合并为一行
+                    best_results.append(f"{group_name}: {' | '.join(group_results)}")
 
-                # 在左上角绘制检测结果
+                    # 获取该组内所有类别的置信度
+                    group_confs = []
+                    group_names = []
+                    for cls_idx in range(start, end + 1):
+                        if cls_idx < len(names):
+                            conf = class_predictions[cls_idx]
+                            group_confs.append(conf)
+                            group_names.append(names[cls_idx])
+
+                    # 找出最高置信度及其对应的类别
+                    if group_confs:
+                        max_conf = max(group_confs)
+                        max_idx = group_confs.index(max_conf)
+                        best_class_name = group_names[max_idx]
+                        chinese_name = chinese_names.get(best_class_name, best_class_name)
+
+                        # 保存到结果字典
+                        results_dict[filename]["predictions"][group_name] = chinese_name
+                        results_dict[filename]["confidences"][group_name] = float(max_conf)
+
+                # 在左上角绘制检测结果，添加背景色提高可读性
                 y_pos = 30
                 for label in best_results:
-                    draw.text((10, y_pos), label, font=font, fill=(0, 255, 0))
-                    y_pos += 30
+                    # 获取文本框大小
+                    label_bbox = draw.textbbox((10, y_pos), label, font=font)
+                    # 绘制半透明黑色背景
+                    draw.rectangle(
+                        [label_bbox[0] - 5, label_bbox[1] - 5, label_bbox[2] + 5, label_bbox[3] + 5],
+                        fill=(0, 0, 0, 180)
+                    )
+                    # 绘制白色文本
+                    draw.text((10, y_pos), label, font=font, fill=(255, 255, 255))
+                    y_pos += 35
 
                 # 将PIL图像转回OpenCV格式
                 im0 = cv2.cvtColor(np.array(im0_pil), cv2.COLOR_RGB2BGR)
 
                 # 绘制置信度最高的框
                 x1, y1, x2, y2 = map(int, max_conf_box)
-                cv2.rectangle(im0, (x1, y1), (x2, y2), (0, 255, 0), 2)  # 绿色框，线宽2
+                cv2.rectangle(im0, (x1, y1), (x2, y2), (0, 255, 0), 2)
 
-                # 如果需要保存结果
+                output_path = str(save_dir / 'results.json')
+                with open(output_path, 'w', encoding='utf-8') as f:
+                    json.dump(results_dict, f, ensure_ascii=False, indent=4)
+
+                # 保存详细的预测结果到txt文件
                 if save_txt:
-                    for *xyxy, conf, cls in reversed(det):
-                        c = int(cls)
-                        if save_format == 0:
-                            coords = (xyxy2xywh(torch.tensor(xyxy).view(1, 4)) / gn).view(-1).tolist()
-                        else:
-                            coords = (torch.tensor(xyxy).view(1, 4) / gn).view(-1).tolist()
-                        line = (cls, *coords, conf) if save_conf else (cls, *coords)
-                        with open(f"{txt_path}.txt", "a") as f:
-                            f.write(("%g " * len(line)).rstrip() % line + "\n")
+                    with open(f"{txt_path}.txt", "a") as f:
+                        # 写入每个组的详细结果
+                        for group_name, (start, end) in groups.items():
+                            f.write(f"\n{group_name}:\n")
+                            for cls_idx in range(start, end + 1):
+                                if cls_idx < len(names):
+                                    conf = class_predictions[cls_idx]
+                                    chinese_name = chinese_names.get(names[cls_idx], names[cls_idx])
+                                    f.write(f"{chinese_name}: {conf:.4f}\n")
+                        f.write("\n")
 
-                # Stream results
-                if view_img:
-                    if platform.system() == "Linux" and p not in windows:
-                        windows.append(p)
-                        cv2.namedWindow(str(p), cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
-                        cv2.resizeWindow(str(p), im0.shape[1], im0.shape[0])
-                    cv2.imshow(str(p), im0)
-                    cv2.waitKey(1)
-
-                # Save results (image with detections)
-                if save_img:
-                    if dataset.mode == "image":
-                        cv2.imwrite(save_path, im0)
-                    else:  # 'video' or 'stream'
-                        if vid_path[i] != save_path:
-                            vid_path[i] = save_path
-                            if isinstance(vid_writer[i], cv2.VideoWriter):
-                                vid_writer[i].release()
-                            if vid_cap:
-                                fps = vid_cap.get(cv2.CAP_PROP_FPS)
-                                w = int(vid_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                                h = int(vid_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                        # 保存检测框坐标
+                        for *xyxy, conf, cls in reversed(det):
+                            c = int(cls)
+                            if save_format == 0:
+                                coords = (xyxy2xywh(torch.tensor(xyxy).view(1, 4)) / gn).view(-1).tolist()
                             else:
-                                fps, w, h = 30, im0.shape[1], im0.shape[0]
-                            save_path = str(Path(save_path).with_suffix(".mp4"))
-                            vid_writer[i] = cv2.VideoWriter(save_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
-                        vid_writer[i].write(im0)
-
-                # Print time (inference-only)
-                LOGGER.info(f"{s}{'' if len(det) else '(no detections), '}{dt[1].dt * 1E3:.1f}ms")
+                                coords = (torch.tensor(xyxy).view(1, 4) / gn).view(-1).tolist()
+                            line = (cls, *coords, conf) if save_conf else (cls, *coords)
+                            f.write(("%g " * len(line)).rstrip() % line + "\n")
 
     # Print results
     t = tuple(x.t / seen * 1e3 for x in dt)  # speeds per image
@@ -381,6 +427,183 @@ def run(
         LOGGER.info(f"Results saved to {colorstr('bold', save_dir)}{s}")
     if update:
         strip_optimizer(weights[0])  # update model (to fix SourceChangeWarning)
+
+    # source = str(source)
+    # save_img = not nosave and not source.endswith(".txt")  # save inference images
+    # is_file = Path(source).suffix[1:] in (IMG_FORMATS + VID_FORMATS)
+    # is_url = source.lower().startswith(("rtsp://", "rtmp://", "http://", "https://"))
+    # webcam = source.isnumeric() or source.endswith(".streams") or (is_url and not is_file)
+    # screenshot = source.lower().startswith("screen")
+    # if is_url and is_file:
+    #     source = check_file(source)  # download
+    #
+    # # Initialize results dictionary for JSON output
+    # results_dict = {}
+    #
+    # # Directories
+    # save_dir = increment_path(Path(project) / name, exist_ok=exist_ok)  # increment run
+    # (save_dir / "labels" if save_txt else save_dir).mkdir(parents=True, exist_ok=True)  # make dir
+    #
+    # # Load model
+    # device = select_device(device)
+    # model = DetectMultiBackend(weights, device=device, dnn=dnn, data=data, fp16=half)
+    # stride, names, pt = model.stride, model.names, model.pt
+    # imgsz = check_img_size(imgsz, s=stride)  # check image size
+    #
+    # # Dataloader
+    # bs = 1  # batch_size
+    # if webcam:
+    #     view_img = check_imshow(warn=True)
+    #     dataset = LoadStreams(source, img_size=imgsz, stride=stride, auto=pt, vid_stride=vid_stride)
+    #     bs = len(dataset)
+    # elif screenshot:
+    #     dataset = LoadScreenshots(source, img_size=imgsz, stride=stride, auto=pt)
+    # else:
+    #     dataset = LoadImages(source, img_size=imgsz, stride=stride, auto=pt, vid_stride=vid_stride)
+    # vid_path, vid_writer = [None] * bs, [None] * bs
+    #
+    # # Run inference
+    # model.warmup(imgsz=(1 if pt or model.triton else bs, 3, *imgsz))  # warmup
+    # seen, windows, dt = 0, [], (Profile(device=device), Profile(device=device), Profile(device=device))
+    # for path, im, im0s, vid_cap, s in dataset:
+    #     with dt[0]:
+    #         im = torch.from_numpy(im).to(model.device)
+    #         im = im.half() if model.fp16 else im.float()  # uint8 to fp16/32
+    #         im /= 255  # 0 - 255 to 0.0 - 1.0
+    #         if len(im.shape) == 3:
+    #             im = im[None]  # expand for batch dim
+    #         if model.xml and im.shape[0] > 1:
+    #             ims = torch.chunk(im, im.shape[0], 0)
+    #
+    #     # Inference
+    #     with dt[1]:
+    #         visualize = increment_path(save_dir / Path(path).stem, mkdir=True) if visualize else False
+    #         if model.xml and im.shape[0] > 1:
+    #             pred = None
+    #             for image in ims:
+    #                 if pred is None:
+    #                     pred = model(image, augment=augment, visualize=visualize).unsqueeze(0)
+    #                 else:
+    #                     pred = torch.cat((pred, model(image, augment=augment, visualize=visualize).unsqueeze(0)), dim=0)
+    #             pred = [pred, None]
+    #         else:
+    #             pred = model(im, augment=augment, visualize=visualize)
+    #
+    #     # NMS
+    #     with dt[2]:
+    #         pred = non_max_suppression(pred, conf_thres, iou_thres, classes, agnostic_nms, max_det=max_det)
+    #
+    #     # Get original network output
+    #     with torch.no_grad():
+    #         output = model(im)
+    #         if isinstance(output, (list, tuple)):
+    #             output = output[0]
+    #
+    #         if len(output.shape) == 4:
+    #             output = output.reshape(output.shape[0], -1, output.shape[-1])
+    #
+    #         cls_scores = output[0, :, 5:]  # [num_anchors, num_classes]
+    #         cls_scores = torch.sigmoid(cls_scores)
+    #         max_scores, _ = torch.max(cls_scores, dim=0)  # [num_classes]
+    #         class_predictions = {j: float(max_scores[j]) for j in range(len(names))}
+    #
+    #     # Process predictions
+    #     for i, det in enumerate(pred):  # per image
+    #         seen += 1
+    #         if webcam:  # batch_size >= 1
+    #             p, im0, frame = path[i], im0s[i].copy(), dataset.count
+    #             s += f"{i}: "
+    #         else:
+    #             p, im0, frame = path, im0s.copy(), getattr(dataset, "frame", 0)
+    #
+    #         p = Path(p)  # to Path
+    #         save_path = str(save_dir / p.name)
+    #         filename = p.name
+    #
+    #         # Initialize entry for this image
+    #         results_dict[filename] = {
+    #             "predictions": {},
+    #             "confidences": {}
+    #         }
+    #
+    #         # Group mapping for results
+    #         group_mapping = {
+    #             "物品": (0, 2, ["live_face", "live_body", "general_item"]),
+    #             "特征": (3, 5, ["not_obvious_features", "obvious_features_but_ambiguity", "obvious_features"]),
+    #             "材质": (6, 8, ["reflective", "diffuse", "transparent"]),
+    #             "颜色": (9, 12, ["dark_color", "light_color", "warm_color", "dark_gray"]),
+    #             "标记": (13, 14, ["no_marker", "has_marker"])
+    #         }
+    #
+    #         # Chinese name mapping
+    #         pred_map = {
+    #             "live_face": "人脸",
+    #             "live_body": "人体",
+    #             "general_item": "普通物体",
+    #             "not_obvious_features": "无特征",
+    #             "obvious_features_but_ambiguity": "特征有歧义",
+    #             "obvious_features": "有特征",
+    #             "reflective": "反光",
+    #             "diffuse": "漫反射",
+    #             "transparent": "透明",
+    #             "dark_color": "暗色",
+    #             "light_color": "浅色",
+    #             "warm_color": "暖色",
+    #             "dark_gray": "深灰",
+    #             "no_marker": "无标记点",
+    #             "has_marker": "有标记点"
+    #         }
+    #
+    #         # Process each group
+    #         for group_name, (start, end, class_names) in group_mapping.items():
+    #             # Get confidences for this group
+    #             group_confs = [class_predictions[j] for j in range(start, min(end + 1, len(names)))]
+    #
+    #             # Get max confidence and corresponding class index for this group
+    #             max_conf = max(group_confs)
+    #             max_idx = group_confs.index(max_conf) + start
+    #
+    #             # Store results
+    #             results_dict[filename]["predictions"][group_name] = pred_map[names[max_idx]]
+    #             results_dict[filename]["confidences"][group_name] = float(max_conf)
+    #
+    #         # Draw boxes if det contains predictions
+    #         if len(det):
+    #             # Rescale boxes from img_size to im0 size
+    #             det[:, :4] = scale_boxes(im.shape[2:], det[:, :4], im0.shape).round()
+    #
+    #             # Save results (image with detections)
+    #             if save_img:
+    #                 if dataset.mode == "image":
+    #                     cv2.imwrite(save_path, im0)
+    #                 else:  # 'video' or 'stream'
+    #                     if vid_path[i] != save_path:  # new video
+    #                         vid_path[i] = save_path
+    #                         if isinstance(vid_writer[i], cv2.VideoWriter):
+    #                             vid_writer[i].release()  # release previous video writer
+    #                         if vid_cap:  # video
+    #                             fps = vid_cap.get(cv2.CAP_PROP_FPS)
+    #                             w = int(vid_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    #                             h = int(vid_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    #                         else:  # stream
+    #                             fps, w, h = 30, im0.shape[1], im0.shape[0]
+    #                         save_path = str(Path(save_path).with_suffix(".mp4"))  # force *.mp4 suffix on results videos
+    #                         vid_writer[i] = cv2.VideoWriter(save_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    #                     vid_writer[i].write(im0)
+    #
+    # # Save results to JSON file
+    # json_path = save_dir / 'results.json'
+    # with open(str(json_path), 'w', encoding='utf-8') as f:
+    #     json.dump(results_dict, f, ensure_ascii=False, indent=4)
+    #
+    # # Print results
+    # t = tuple(x.t / seen * 1e3 for x in dt)  # speeds per image
+    # LOGGER.info(f"Speed: %.1fms pre-process, %.1fms inference, %.1fms NMS per image at shape {(1, 3, *imgsz)}" % t)
+    # if save_txt or save_img:
+    #     s = f"\n{len(list(save_dir.glob('labels/*.txt')))} labels saved to {save_dir / 'labels'}" if save_txt else ""
+    #     LOGGER.info(f"Results saved to {colorstr('bold', save_dir)}{s}")
+    # if update:
+    #     strip_optimizer(weights[0])  # update model (to fix SourceChangeWarning)
 
 
 def parse_opt():
@@ -428,12 +651,12 @@ def parse_opt():
         ```
     """
     parser = argparse.ArgumentParser()
-    parser.add_argument("--weights", nargs="+", type=str, default=ROOT / "D:/work/yolov5/runs/train/exp42/weights/best.pt", help="model path or triton URL")
-    parser.add_argument("--source", type=str, default=ROOT / "D:/work/yolov5/data/images", help="file/dir/URL/glob/screen/0(webcam)")
+    parser.add_argument("--weights", nargs="+", type=str, default=ROOT / "D:/work/yolov5/runs/train/exp32/weights/best.pt", help="model path or triton URL")
+    parser.add_argument("--source", type=str, default=ROOT / "D:/work/yolov5/data/06 - 1231测试集", help="file/dir/URL/glob/screen/0(webcam)")
     parser.add_argument("--data", type=str, default=ROOT / "D:/work/yolov5/data/objectMaterial/object.yaml", help="(optional) dataset.yaml path")
     parser.add_argument("--imgsz", "--img", "--img-size", nargs="+", type=int, default=[640], help="inference size h,w")
-    parser.add_argument("--conf-thres", type=float, default=0.0001, help="confidence threshold")
-    parser.add_argument("--iou-thres", type=float, default=0.8, help="NMS IoU threshold")
+    parser.add_argument("--conf-thres", type=float, default=0.01, help="confidence threshold")
+    parser.add_argument("--iou-thres", type=float, default=0.5, help="NMS IoU threshold")
     parser.add_argument("--max-det", type=int, default=1000, help="maximum detections per image")
     parser.add_argument("--device", default="", help="cuda device, i.e. 0 or 0,1,2,3 or cpu")
     parser.add_argument("--view-img", action="store_true", help="show results")
